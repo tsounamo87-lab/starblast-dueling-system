@@ -1,13 +1,32 @@
 const { BrowserClient } = require('starblast-modding');
 const path = require('path');
+const fs = require('fs');
 
 // Which mod the duel room runs. Configure via .env:
 //   MOD_URL  = https URL to a mod file (e.g. a raw.githubusercontent.com link) — auto-reloads on change
 //   MOD_PATH = absolute/relative path to a local mod file — auto-reloads on change
-// If neither is set, falls back to the default Starblast duel mod (sdc.js).
+// If neither is set, it uses the bundled mod (moon-dueling.js at the repo root) when present,
+// otherwise the default Starblast duel mod (sdc.js).
+const BUNDLED_MOD = path.resolve(__dirname, '../../moon-dueling.js');
 const MOD_URL = process.env.MOD_URL || null;
-const MOD_PATH = process.env.MOD_PATH ? path.resolve(process.env.MOD_PATH) : null;
+const MOD_PATH = process.env.MOD_PATH
+    ? path.resolve(process.env.MOD_PATH)
+    : (fs.existsSync(BUNDLED_MOD) ? BUNDLED_MOD : null);
 const DEFAULT_MOD = 'https://starblast.data.neuronality.com/mods/sdc.js';
+
+// ── Live console state ──────────────────────────────────────────────
+// The currently-running room's BrowserClient, plus a ring buffer of log lines
+// so the web console can stream output and run commands in the mod context.
+let activeContainer = null;
+const LOG_CAP = 500;
+let logBuffer = [];   // { seq, t, level, msg }
+let logSeq = 0;
+
+function pushLog(level, msg) {
+    logSeq += 1;
+    logBuffer.push({ seq: logSeq, t: Date.now(), level, msg: String(msg) });
+    if (logBuffer.length > LOG_CAP) logBuffer = logBuffer.slice(-LOG_CAP);
+}
 
 class BrowserClientService {
     static async createDuelRoom(ecpKey) {
@@ -18,17 +37,24 @@ class BrowserClientService {
             const container = new BrowserClient({
                 cacheECPKey: false
             });
+            activeContainer = container;
+            logBuffer = [];
+            logSeq = 0;
+            pushLog('info', 'Room starting…');
 
             container.getNode().on('error', (err) => {
                 console.error('ModdingClient Error:', err);
+                pushLog('error', err && err.message ? err.message : err);
             });
 
             container.getNode().on('log', (msg) => {
                 console.log('Starblast:', msg);
+                pushLog('log', msg);
             });
 
             // Handle start event to get the room link
             container.getNode().on('start', (link) => {
+                pushLog('info', 'Room ready: ' + link);
                 resolve(link);
             });
 
@@ -41,7 +67,7 @@ class BrowserClientService {
                     }
                     container.setRegion('Europe');
                     container.setECPKey(ecpKey);
-                    
+
                     console.log("BrowserClient executing...");
                     await container.start();
                 } catch (err) {
@@ -58,6 +84,30 @@ class BrowserClientService {
                 }
             }, 30000);
         });
+    }
+
+    // ── Console support ──────────────────────────────────────────────
+    static isRoomActive() {
+        return !!(activeContainer && activeContainer.getNode && activeContainer.getNode().link);
+    }
+
+    // Return log lines with seq greater than `since` (for incremental polling).
+    static getLogs(since = 0) {
+        const lines = logBuffer.filter(l => l.seq > since);
+        return { lines, lastSeq: logSeq, active: BrowserClientService.isRoomActive() };
+    }
+
+    // Run an arbitrary mod command (kick(1), rankedDuel(1,2), say("hi"), …) in the
+    // running mod's context and return its captured output.
+    static async execCommand(command) {
+        if (!activeContainer) throw new Error('No active room. Create an event first.');
+        pushLog('cmd', '> ' + command);
+        const res = await activeContainer.execute(command, { allowEval: true, captureOutput: true });
+        const out = res && res.output !== undefined ? res.output : '';
+        if (out !== undefined && out !== '' && out !== null) {
+            pushLog(res && res.success === false ? 'error' : 'out', typeof out === 'string' ? out : JSON.stringify(out));
+        }
+        return { success: !res || res.success !== false, output: out };
     }
 }
 
